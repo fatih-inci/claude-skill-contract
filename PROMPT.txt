@@ -1,0 +1,383 @@
+Split the Claude Code skill below into one file per step and set up two hooks.
+Have the model read only the section each step needs. Use a UserPromptSubmit hook
+to suggest the skill for matching requests and a Stop hook to check the transcript
+for proof of each required step. Skill to restructure: <SKILL NAME OR PATH>
+
+Work in this project's .claude/ folder. Use Node with no dependencies for every
+script. Don't commit. Follow the steps in order.
+
+Step 1. Read the whole skill: its SKILL.md and every file it points to. List its steps
+in order. Pick the steps the model must not skip: at most four, the ones whose absence
+would make the result wrong, not just shorter. For each, decide what in the transcript
+proves it was done, using one of the three kinds in Step 4. Say why for each in the
+final report.
+
+Step 2. Move each step's text into its own file, .claude/skills/<name>/sections/
+<step>.md. Move the text as it is: don't shorten, merge or reword instructions, and keep
+horizontal rules and blank lines, so a line diff shows only the added header lines. Each
+section file starts with one line saying which step it is and that the next
+section is read alone, in its own call, after this step's last command returned. Keep any scripts the skill
+already runs where they are.
+
+Step 3. Rewrite .claude/skills/<name>/SKILL.md as a short index, under 450 words:
+- Front matter: keep name and description, and add two keys, each written as one line
+  of JSON so a script can read it without a YAML parser:
+  triggers: ["<phrase>", ...]   4 to 8 lowercase phrases a user would type, taken from
+  the description's own phrases first
+  contract: {"version":1,"items":[...]}   the items from Step 4
+- Start the file with --- on its own line. Close the front matter with another
+  standalone --- immediately after contract, before any heading or table.
+- A table with one row per step: step and the section file to read.
+- The rule: finish a step, then read the next step's section file alone: one tool
+  call that does nothing else, not batched or run in parallel with other calls, sent
+  after the previous step's last command returned: never in the same message as any
+  other tool call. Don't read ahead.
+- What the contract checks, in plain words, so the model knows what proof to leave:
+  for example the exact report heading and labels it must print, each label with its
+  whole value on the label's own line, never a list under an empty label. Show values as
+  <placeholders>, never made-up numbers. If a marker is a summary line at the end of
+  long output (a test runner's totals), tell the model to keep it visible, for example
+  `npm test 2>&1 | tail -25`.
+- Ending early: if the skill can't go on (a failed precondition), end with a line
+  `STATUS: BLOCKED` (uppercase) and the reason. If there is nothing to work on, start a
+  line with `Nothing to review` instead (matched ignoring case, any whitespace between
+  the words). Both count as a clean early exit.
+- The escape: if a contract item truly doesn't apply, run
+  node .claude/hooks/skill-contract.mjs waive <item> --reason "<why>"
+  A waiver lets the model finish, but it counts as a miss.
+
+Step 4. Each contract item has an "id" (lowercase letters, digits, ".", "_", "-"), a
+"kind", a "fix" (one sentence the block message shows) and the fields of its kind:
+- report_labels: "heading" and "labels". Look at every assistant text block in the run
+  (each block on its own, not joined) and take the newest one that contains the heading
+  anywhere, ignoring case (search the original text case-insensitively; don't take an
+  offset from a lowercased copy, since "İ" changes length). It need not be the last message: "Done, see the report above"
+  after the report is fine. Only text from the first occurrence of the heading to the
+  end of that block counts. For each label, use the first line that reads "Label: value"
+  there, ignoring case: before the label, any of spaces, tabs, ">", "|", "*", "_" or "-";
+  after it, optional spaces or tabs, an optional "**" or "__", optional spaces or
+  tabs, then the colon. Met when every label has a value that isn't a
+  placeholder. The value starts after the colon, spaces and tabs and one optional "**"
+  or "__", nothing more (no whitespace skipped after that "**" or "__") ("**Verdict:** **TODO**" has the value "**TODO"
+  and counts as real). Strip a trailing "**" or "__" together with any whitespace after it, then every backtick at the very
+  start and end (don't trim before this), then trim
+  it, so
+  "Label: **TODO**" is a placeholder. It is a placeholder only when the whole value is:
+  empty; one [...] with no "]" inside; one <...> with no ">" inside; two or more words,
+  each a single run of A-Z and "_" with no spaces, joined by | with any whitespace
+  (\s) around it ("A B | C D" is real) (like "DONE | BLOCKED", not "A1 | B2"); or,
+  ignoring case, exactly one of tbd, tba, todo, xxx, fixme, placeholder, one or more
+  "-", a single "—", two or more dots, a single "…", or "?" marks. "fixed the TODO in x.ts" is a real value.
+- output_marker: "match", a case-insensitive regular expression (flags "im"). Met when
+  it matches the output of a Bash or PowerShell tool call, whether the call exited 0 or not (a
+  failing test run still proves the tests ran), and the match doesn't come from the
+  command itself: neither the match nor every line of it appears in the command text
+  (so `echo "5 passed"` never counts). This stops a model that types the marker; it
+  doesn't stop one that writes a script to print it, so don't add rules for that:
+  they block honest calls that run a helper next to the real command. Assistant
+  messages and files the model read never count. Pick a marker that the project's own
+  tool prints, such as the test runner's pass/fail summary, never a line printed by a
+  script the skill writes.
+- agent_dispatch: "match", a case-insensitive regular expression (flag "i" only, no
+  "m"). Met when a tool_use
+  named Agent or Task matches it in its description, prompt, subagent_type and name,
+  joined with newlines.
+The model never records an item itself.
+
+Step 5. Write .claude/hooks/skill-route.mjs, a UserPromptSubmit hook. No model call,
+no network; the same prompt always gets the same answer. It reads the JSON from stdin
+and the triggers of every SKILL.md under .claude/skills/. Find .claude/ from the
+script's own location (or CLAUDE_PROJECT_DIR), never the current directory. Both hooks
+take a skill's name from its front-matter name, with one pair of surrounding quotes
+removed.
+- Handle a follow-up before matching triggers. If the entire trimmed user prompt
+  is "Eksik bir şey var mı?" or "Is anything missing?" (case insensitive, optional
+  question mark), do not route or reload a skill. Only accept a session_id from
+  the hook input matching ^[A-Za-z0-9_-]{1,128}$. Without one, print nothing.
+  Otherwise print this instruction, substituting that ID for <id>, and exit 0:
+  "Before answering, run node .claude/hooks/skill-contract.mjs report --session <id>.
+  Check this session's unresolved steps against the conversation. Name missing
+  evidence. Complete only safe, applicable steps already authorized by the user.
+  Respect permissions, waivers and explicit exclusions. Do not reload the skill.
+  Report what you ran and what remains. No record means unknown, not proof that
+  everything ran."
+- Clean the prompt first: drop each <system-reminder>...</system-reminder> block that
+  has its closing tag and lies outside fenced code, leaving nothing in its place, or one
+  space when the characters on both sides aren't whitespace (an unclosed tag and the text after it stay), fenced code (a
+  fence indented at most 3 spaces) and inline code (a backtick run of any length,
+  closed by the same run in the same paragraph; it never crosses a blank line, and an
+  unclosed run is plain text). Then, on what is left, never route a prompt that starts
+  with /, or with <task-notification, <cross-session-message or <agent-message followed
+  by ">" or whitespace, or with "Another Claude session sent a message:".
+  Score only the first 4,000 and last 1,000 characters of what is left.
+- Ignore a trigger with characters other than letters, digits, spaces and . , ' ? ! / -,
+  and one with no content words. A trigger whose distinct content-word stems number one
+  scores only by its whole phrase. Count each distinct content-word stem of a trigger once.
+- Words: lowercase ASCII; any other character splits words. A word may contain letters, digits, an apostrophe suffix of letters only and inner
+  "-", "_", ".", "/" or "\", so "pr-review" and "package.json" stay one word. Content
+  words are the words whose raw lowercase form (before stemming) is not one of exactly
+  these stopwords: a an the this that these those it its i me my we our us you
+  your he she they them their is are was were be been being am do does did done to of
+  in on at by for from with as into onto about and or but so if then than just please
+  can could would should will shall may might must some any all here there now up out
+  over get got let lets want need make sure ok okay hey hi.
+  Stem each word, in this order: remove a trailing 's. If it is longer than 4 and ends
+  in xes, sses, shes, ches or zes, drop 2 letters; otherwise, if it is longer than 3 and
+  ends in a single s (not ss or us), drop 1. Then drop -ing if the word is longer than
+  5, else -ed if longer than 4. Then, if it ends in a doubled consonant other than ll,
+  ss, zz or ff, drop one. So "changes" matches "change", "running" matches "run" and
+  "failing" matches "fails". Read "pull request(s)" (one space) and "pull-request(s)" as the word "pr" when no
+  letter, digit or "_" touches it on either side,
+  in prompts and triggers alike.
+- Score each trigger: 1 when its whole phrase appears in one sentence of the prompt,
+  comparing stemmed words with stopwords kept (so "releases are due" matches the
+  trigger "release")
+  (. ! ? ; followed by whitespace or the end, and newlines, end a sentence).
+  Otherwise the share of its content words found, in any order, within a window of 8
+  consecutive words (the first matched word and the next 7) inside one clause.
+  A clause ends like a sentence, and also at a comma followed by whitespace and one of
+  the words "then", "and then" (any whitespace between), "but", "while", "where", "when",
+  "because", "since", "although" or "though". That word is part of the break and
+  belongs to neither clause. A comma before a plain "and" is not a break. A colon is not a break. When every content word matched in the window, the score is 1. A partial
+  match (some content words missing) counts only if a matched word's stem is 5 or
+  more characters of a-z and 0-9 only (not what, which, where or whose; "added" stems
+  to "ad", so it doesn't qualify); otherwise its score is 0. Take the best window by
+  this score (a window that doesn't qualify counts as 0). A
+  trigger routes at 0.66 or more.
+- Pick one skill: highest score, then more matched words, then name. Within a skill,
+  on equal score and matched words, name a whole-phrase trigger first, then the first
+  listed. Print one line:
+  `This request fits /<skill> (matched "<trigger>"). Run /<skill> with the Skill tool
+  before you start, and tell the user in one sentence that the skill router chose it.`
+  Print nothing when nothing routes.
+- Append one JSON line per decision, {"time","skill" (null when none),"score",
+  "trigger"} and no prompt text, to .claude/skill-contracts/route.log. Always exit 0,
+  also when that write fails.
+
+Step 6. Write .claude/hooks/skill-contract.mjs with these commands. It reads Claude
+Code transcripts: JSON lines with user and assistant messages whose content holds
+text, tool_use and tool_result blocks. It works for every skill with a contract, so a
+second skill needs no new code. Find .claude/ from the script's own location (or
+CLAUDE_PROJECT_DIR). A transcript over 32 MiB, or one that can't be read, counts as
+unreadable. Skip any line that isn't a valid JSON object, wherever it is.
+- Real prompts. Skip records with isSidechain true. A text block that is empty or only
+  whitespace still counts as a real prompt. A user message is not a real user
+  prompt when it holds only tool results or has isMeta true. Judge each of its text
+  blocks on its own: a block whose text starts (after whitespace) with one of these
+  tags, the tag name followed by anything but a letter, digit or "_": <system-reminder>,
+  <task-notification>, <local-command-stdout>, <local-command-stderr>,
+  <user-prompt-submit-hook>, <bash-input>, <bash-stdout> or <bash-stderr> is not a
+  prompt, any other text block is. Ignore queued_command attachments, except that one
+  whose commandMode is task-notification marks that task as notified.
+- Records. A user or assistant record without a message object, or whose content is
+  neither a string nor an array, is an unknown shape, even when isSidechain is true
+  (check the shape before skipping sidechains); so is a transcript with no user or
+  assistant records at all: exit 4 in check, and in stop
+  allow without checking.
+- Loads and runs. A load is a Skill tool call whose skill name, lowercased, first word
+  only and without a leading "/", equals the skill's, a real user message
+  with the typed command (`<command-name>` holding /<name> or <name>, spaces around it
+  allowed, or a message starting with /<name>), or a Read of its SKILL.md whose path (with \ or /) matches
+  skills/.../<name>/SKILL.md. A session that wrote or edited that SKILL.md built the
+  skill, so none of its loads count. A load starts a new run only if a real user prompt
+  came after the previous load of that skill; otherwise it belongs to the same run, so
+  re-reading SKILL.md mid-run loses nothing. A run covers the transcript from its first
+  load to the next run's load, or to the end. Its key is
+  "<skill>@<line number of its first load>".
+- Early exit. Take the final text of the current turn (the last assistant text after
+  the last real user prompt), if it lies inside the run. If its first STATUS line has
+  the value BLOCKED, or a line starting (after spaces, ">", "*", "_", "-") with "Nothing to
+  review" (ignoring case, any whitespace between the words), every item counts as met. This holds in check, stop and report alike.
+- The STATUS line: a line matching, in multiline mode,
+  ^[ \t>*_-]*(\*\*|__)?(STATUS|Status)(\*\*|__)?[ \t]*(\*\*|__)?:[ \t]*(\*\*|__)?[ \t]*(DONE_WITH_CONCERNS|DONE|BLOCKED|NEEDS_CONTEXT)\b
+  The value must be uppercase. Only the first STATUS line of a text block counts.
+- check --transcript <path> --skill <name>: checks the last run. First line
+  `SKILL_CONTRACT_MET <skill>` or the same SKILL_CONTRACT_UNMET text the hook blocks
+  with, then one line per item: met, missing or waived. A waiver is a Bash or PowerShell call whose
+  command contains `skill-contract.mjs waive <item>` (a closing quote may follow .mjs,
+  since the block message quotes the script's path; the item may sit in one pair of
+  single or double quotes; it is the longest run of
+  A-Z, a-z, 0-9, "_", "." and "-" starting with a letter or digit) and, anywhere in the whole command
+  text, a first --reason (followed by a space or "=") with a non-empty value, names
+  an item of this skill (and this skill, if --skill is given; lowercase its value and
+  strip a leading "/" and any plugin prefix through the first ":" in both waive and check), and didn't fail (its
+  result, if there is one yet, doesn't have is_error: true). Only the first waive in a
+  command counts, so the block message asks for one waive call per item. Exit codes: 0 met (waivers included),
+  1 unmet, 2 usage, 3 transcript unreadable, 4 unknown transcript shape, 5 skill has
+  no valid contract, 6 skill never loaded.
+- waive <item> --reason "<why>" [--skill <name>]: stateless. Print
+  `SKILL_CONTRACT_WAIVED <item>: <reason>`. Exit 2 without a reason, or if the item
+  isn't in the contract of --skill (or of the one skill that has that id).
+- report [--session <id>]: read the records (one session or all). Re-check each run
+  recorded blocked or deferred against its transcript. If the transcript can't be
+  read, keep the recorded outcome. Still unmet: miss. Met: a
+  blocked run becomes fixed_after_block, a deferred run becomes met, both keeping
+  their waived ids. A row is a miss when its outcome is blocked or miss, or its waived
+  list is not empty. Print exactly: `SKILL_CONTRACT_REPORT runs=<n> misses=<m>` (n
+  counts every row, m the miss rows), then one line per skill and item among the miss
+  rows, `<skill> <item> misses=<k>` (missing and waived ids both count), then one line
+  per miss row, `<session id> <skill> <outcome> <missing or waived ids>`. Exit 0.
+- stop (no command, as the Stop hook): read the hook JSON from stdin. If it has
+  last_assistant_message that isn't empty after trimming, re-read the transcript for up to 2 seconds until the final
+  assistant text of the current turn equals it; if it never does, append it as the
+  final message. A record file that exists but isn't valid JSON with a runs array:
+  allow and write nothing. Then take the most
+  recently loaded skill that has a contract and decide in this order:
+  1. No skill with a contract loaded: exit 0, record nothing.
+  2. This run is already recorded met, met_waived or met_after_block: it is final.
+     Allow the stop and change nothing, so later unrelated turns in the session never
+     reopen it. Pending agents (step 4) still get the deferred_agents and deferred_at
+     bookkeeping here (time first seen, never the tool_use's own timestamp) in every
+     session, and in a headless session step 4's block applies first.
+  3. Is this a final turn? The turn is the assistant text and tool_use events after
+     the last real user prompt. Its final text is the last text block in it. It is a
+     pause for the user when its STATUS value is NEEDS_CONTEXT, or its last event is a
+     tool call whose name ends in AskUserQuestion, or its last event is the final text
+     and the last paragraph of that text matches \?[\s*_)"']*$ (don't strip "]" or
+     backticks). Any other STATUS value makes the turn final, even if the text ends
+     with "?" or the last event is an AskUserQuestion call. On a pause, allow the stop and record nothing, so the real final stop is
+     checked later. Exception: in a headless session (env SKILL_CONTRACT_HEADLESS=1 or
+     CI set) nobody answers, so a pause is checked like a final turn.
+  4. Background agents still running. A tool_use named Agent or Task has as ids its
+     tool_use id and any id its result names after a whole-word "agent" or "task", an optional
+     "_", "-" or space, "id", an optional quote, a required ":" or "=" and an optional
+     quote (as in "agentId: x" or {"agent_id":"x"}). It is pending when
+     it has no result yet (then no notice clears it), or when its input has run_in_background true or its result
+     matches /\basync agent launched\b/i, and no later notice names its id,
+     agent_id, agent-id, agent id or task id. A notice is a task-notification, a
+     queued task-notification attachment, or any other non-prompt text (isMeta, or a
+     block starting with one of the tags under Real prompts) that comes after the
+     tool's result; sidechain records never count. A notice names an id only as a whole word: not
+     preceded or followed by A-Z, a-z, 0-9, "_" or "-". On a final turn with pending agents, allow the stop without checking
+     and record outcome deferred (or keep the run's current outcome) with deferred_at,
+     the time this set of agents was first seen. Once the same set has been pending for
+     10 minutes, check normally. Keep deferred_agents and deferred_at while that same
+     set is still pending, also after the check, so the 10 minutes never restart and a
+     later stop is checked at once; clear them only when the set changes or empties. In a headless session, block instead, with
+     {"decision":"block","reason":"SKILL_CONTRACT_AGENTS_RUNNING <skill>: <n>
+     background agent(s) still running (<ids>). Wait for their notices, then finish."}
+     on every stop until they finish or the 10 minutes pass, and record
+     "agents_blocked_at" (ISO time) the first time. A later stop with stop_hook_active
+     true is still checked and can block when agents_blocked_at is set; step 5's
+     "another hook" rule applies only when it is absent.
+  5. Check the items, then:
+     - All met: met_after_block if the record has blocked_at (waived ids from this
+       check), else
+       met_waived if there are waivers, else met.
+     - Unmet and the record has blocked_at (outcome blocked, miss or met_after_block):
+       record miss and allow; if the record is already miss, leave it as it is, even
+       when the missing list changed. A miss can still become met_after_block later.
+     - Unmet, no blocked_at, no agents_blocked_at, stop_hook_active true: another hook
+       blocked this turn.
+       Allow and write nothing; ours may still block later.
+     - Unmet, no blocked_at, and stop_hook_active false or agents_blocked_at set: write the record as blocked with
+       blocked_at, then print {"decision":"block","reason":"SKILL_CONTRACT_UNMET <skill>
+       (contract v1): missing <ids>. Fix: <id>: <fix>; <id>: <fix>. If an item truly
+       does not apply, run node \"<absolute path of this script>\" waive <item>
+       --reason \"<why>\", one call per item (this session only; counted as a miss).
+       This blocks once."}
+  Exit codes 3 to 6, a record that can't be written, or anything that fails to parse:
+  exit 0 without blocking.
+Records: one JSON file per session, .claude/skill-contracts/<session id>.json (in
+the file name, replace each character other than A-Z, a-z, 0-9, "_" and "-" with "_"
+and cut it to 128 characters; with no session_id or no transcript_path in the hook
+input, allow and record nothing), shaped
+exactly {"session_id":"...","runs":[{"key":"<skill>@<line>","skill":"...",
+"load_line":N,"outcome":"...","missing":[...],"waived":[...],"time":"<ISO>",
+"transcript_path":"..."}]}, one entry per run key, updated in place; outcomes are met,
+met_waived, blocked, met_after_block, miss and deferred. Add "blocked_at" (ISO time)
+when the run is first blocked and keep it, "agents_blocked_at" as step 4 says (only on
+pending-agent writes; drop it when the outcome becomes met, blocked, miss or
+met_after_block), and
+"deferred_agents" and "deferred_at"
+while agents are pending. Rewrite a record only when something changes. Write it
+through a temp file and a rename, before any block. Append one line to
+.claude/skill-contracts/hook.log on every exit path of stop, including no skill, a
+pause, a corrupt record and a fail-open error (skip it only if the log itself can't be
+written).
+
+Step 7. Test the scripts without starting a new session, and without loading the
+skill in this session. Write small fake transcripts with your file-writing tool, not a
+shell command, and don't print them. Run check on each, pipe Stop input to the hook
+(with stop_hook_active false, then true where noted), and show each output. Cases and
+expected results:
+- Skill loads, every item met: met. A placeholder value ("TODO" or "[...]" alone) in
+  the report: missing. "fixed the TODO in x.ts" as a value: met. The report is in an
+  earlier message and the last message says "Done, see above": met.
+- A waiver: met_waived, and report counts it as a miss.
+- Final message ends with a question and no STATUS line: allow, nothing recorded. Same
+  text with SKILL_CONTRACT_HEADLESS=1: checked and blocked. Final message with
+  STATUS: NEEDS_CONTEXT: allow, nothing recorded. "STATUS: DONE" and a closing
+  question: checked.
+- Final message "STATUS: BLOCKED", or a line starting "Nothing to review": met in
+  check, stop and report.
+- An `echo` that prints the test marker: missing. The real test command sharing a
+  Bash call with `node -e "x.then(m => console.log(m))" > /tmp/out.txt`: counts.
+- SKILL.md read twice mid-run: one run. A system-reminder user message (or one with
+  isMeta true) between the two reads: still one run. An isSidechain record with the
+  marker or report: ignored. A Read path written with backslashes: counts as a load.
+- Met run followed by an unrelated question and a plain answer: no block, record stays
+  met.
+- An unmet run: stop with stop_hook_active true and no block of ours: allow, no
+  record written. Then false: record blocked with blocked_at, block message in the
+  exact wording above. A second unmet stop: miss, no block. Fixed in a later check:
+  met_after_block.
+- An Agent call with run_in_background true and no notification, final turn: allow,
+  record deferred. With a task-notification naming it: checked normally. With
+  SKILL_CONTRACT_HEADLESS=1: block with SKILL_CONTRACT_AGENTS_RUNNING.
+- report on a blocked record whose transcript now passes: fixed_after_block, not
+  listed as a miss; with a waiver in it: listed.
+- No skill loaded: allow, nothing recorded. A records folder that can't be written:
+  exit 0, no output. A record file holding "{not json" after a block: allow, no second
+  block, file untouched.
+- Values: "Verdict: **TODO**" is a placeholder; "Verdict: [BLOCK] see [1]",
+  "Scope: <2 commits> and <1 file>", "**Tests **: 4", "Verdict: A1 | B2", "Verdict: A B | C D"
+  and "**Verdict:** **TODO**" are real values; "Docs: `TODO` " (trailing space) is
+  real. A final text ending "nothing to  review": early exit. A mid-file line that
+  isn't JSON (`{not json`) is skipped, and check on that transcript still runs:
+  show it. A waive whose --reason sits after a
+  backslash-newline counts. A notice for agent "abcd" doesn't notify agent "abc". `waive "report" --reason x`
+  (item in quotes) counts. So does the block message's own command, with the quoted
+  absolute path: `node "<absolute path>/skill-contract.mjs" waive report --reason "x"`.
+- Follow-up: test both questions with a valid session_id. The instruction must
+  request the report for that session only. Missing or invalid IDs produce no
+  command. A different prompt or a quoted question must not trigger a report.
+- Router: the one-word trigger "release" and the prompt "releases are due": 1. The
+  prompt "<system-reminder>add an endpoint" (no closing tag) is still scored.
+  "Reviewed the design doc, then opened the PR" against "review this pr": no route.
+- "Verdict\t: x" is found; "Verdict: **TODO**  " (trailing spaces) is a placeholder.
+  An agent_dispatch item matched only by subagent_type: met. Headless, with the same
+  background agent pending for over 10 minutes (set deferred_at in the record 11
+  minutes back): the next stop is checked at once, and the one after records miss.
+  Headless, blocked with AGENTS_RUNNING, then the agent's notice arrives and the next
+  stop (stop_hook_active true) is unmet: blocked with SKILL_CONTRACT_UNMET.
+  Headless, a run already recorded met, then a new background Agent call with no
+  notice and a stop: blocked with SKILL_CONTRACT_AGENTS_RUNNING.
+- A final text with "STATUS: DONE" whose last event is an AskUserQuestion call:
+  checked like a final turn. A user text block starting
+  `<task-notification id="1">`: not a real prompt.
+- A final text with "STATUS: DONE_WITH_CONCERNS" and later "STATUS: BLOCKED": the
+  first line wins, so no early exit.
+- A user message with a <system-reminder> text block and a second, plain text block
+  between two SKILL.md reads: two runs. A waive inside a shell loop
+  (`for i in a b; do ... waive $i ...`): no waiver counted.
+- skill-route.mjs: a prompt matching a trigger with "change" while saying "changes"
+  routes; "running" matches a trigger with "run"; a matching prompt and a
+  non-matching one; a prompt starting with <task-notification>: nothing; a trigger
+  that shares only short words with the prompt and misses some of them: nothing; the
+  trigger "run all tests" and the prompt "run the tests": routes (every content word
+  matched); "package.json" and "pr-review" stay one word; "a pull-request review"
+  matches "review this pr"; the trigger "add a new endpoint" and the prompt "I added a
+  new button": nothing (no 5-character stem among the matched words).
+Fix what doesn't behave as above, then delete the fake files and the records they made.
+
+Read SKILL.md back from disk. Verify the first line is --- and the line after
+contract is exactly ---. Fix either delimiter if missing before continuing.
+
+Step 8. Register both hooks in .claude/settings.json. Merge with what's there, don't
+overwrite other settings. Use commands of the form
+node "$CLAUDE_PROJECT_DIR/.claude/hooks/skill-route.mjs".
+
+Step 9. Report in a short table: the old SKILL.md word count, the new one, each
+section file with its word count, the contract items with their kind and what proves
+them, and the triggers. Then list the files you created or changed.
