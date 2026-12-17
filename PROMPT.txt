@@ -17,7 +17,9 @@ Step 2. Move each step's text into its own file, .claude/skills/<name>/sections/
 horizontal rules and blank lines, so a line diff shows only the added header lines. Each
 section file starts with one line saying which step it is and that the next
 section is read alone, in its own call, after this step's last command returned. Keep any scripts the skill
-already runs where they are.
+already runs where they are. Keep the skill's injected commands (lines written as !`<command>`,
+which Claude Code runs when the skill loads) and its start or preamble block in SKILL.md:
+don't move them into a section file, shorten them or change their order.
 
 Step 3. Rewrite .claude/skills/<name>/SKILL.md as a short index, under 450 words:
 - Front matter: keep name and description, and add two keys, each written as one line
@@ -25,6 +27,8 @@ Step 3. Rewrite .claude/skills/<name>/SKILL.md as a short index, under 450 words
   triggers: ["<phrase>", ...]   4 to 8 lowercase phrases a user would type, taken from
   the description's own phrases first
   contract: {"version":1,"items":[...]}   the items from Step 4
+- Right after the front matter, keep the skill's injected commands and start or preamble
+  block exactly as they were. They don't count toward the 450 words.
 - Start the file with --- on its own line. Close the front matter with another
   standalone --- immediately after contract, before any heading or table.
 - A table with one row per step: step and the section file to read.
@@ -41,7 +45,8 @@ Step 3. Rewrite .claude/skills/<name>/SKILL.md as a short index, under 450 words
 - Ending early: if the skill can't go on (a failed precondition), end with a line
   `STATUS: BLOCKED` (uppercase) and the reason. If there is nothing to work on, start a
   line with `Nothing to review` instead (matched ignoring case, any whitespace between
-  the words). Both count as a clean early exit.
+  the words). Both end the run early. The hook records that as its own outcome, exited_early, never as met,
+  and `report` lists it.
 - The escape: if a contract item truly doesn't apply, run
   node .claude/hooks/skill-contract.mjs waive <item> --reason "<why>"
   A waiver lets the model finish, but it counts as a miss.
@@ -187,7 +192,11 @@ unreadable. Skip any line that isn't a valid JSON object, wherever it is.
 - Early exit. Take the final text of the current turn (the last assistant text after
   the last real user prompt), if it lies inside the run. If its first STATUS line has
   the value BLOCKED, or a line starting (after spaces, ">", "*", "_", "-") with "Nothing to
-  review" (ignoring case, any whitespace between the words), every item counts as met. This holds in check, stop and report alike.
+  review" (ignoring case, any whitespace between the words), the run exited early. No item
+  counts as met, and an early exit is never recorded as met. Its reason is the rest of that
+  line after the colon (or the whole "Nothing to review" line), trimmed, and its step is the
+  file name, without the extension, of the last skill file the run read with a Read call
+  ("unknown" if it read none). This holds in check, stop and report alike.
 - The STATUS line: a line matching, in multiline mode,
   ^[ \t>*_-]*(\*\*|__)?(STATUS|Status)(\*\*|__)?[ \t]*(\*\*|__)?:[ \t]*(\*\*|__)?[ \t]*(DONE_WITH_CONCERNS|DONE|BLOCKED|NEEDS_CONTEXT)\b
   The value must be uppercase. Only the first STATUS line of a text block counts.
@@ -204,7 +213,9 @@ unreadable. Skip any line that isn't a valid JSON object, wherever it is.
   result, if there is one yet, doesn't have is_error: true). Only the first waive in a
   command counts, so the block message asks for one waive call per item. Exit codes: 0 met (waivers included),
   1 unmet, 2 usage, 3 transcript unreadable, 4 unknown transcript shape, 5 skill has
-  no valid contract, 6 skill never loaded.
+  no valid contract, 6 skill never loaded, 7 exited early. For an early exit the first line is
+  `SKILL_CONTRACT_EXITED_EARLY <skill>: <reason> (at <step>)` and every item line says
+  not_checked.
 - waive <item> --reason "<why>" [--skill <name>]: stateless. Print
   `SKILL_CONTRACT_WAIVED <item>: <reason>`. Exit 2 without a reason, or if the item
   isn't in the contract of --skill (or of the one skill that has that id).
@@ -212,11 +223,13 @@ unreadable. Skip any line that isn't a valid JSON object, wherever it is.
   recorded blocked or deferred against its transcript. If the transcript can't be
   read, keep the recorded outcome. Still unmet: miss. Met: a
   blocked run becomes fixed_after_block, a deferred run becomes met, both keeping
-  their waived ids. A row is a miss when its outcome is blocked or miss, or its waived
+  their waived ids. A row is a miss when its outcome is blocked, miss or exited_early, or its waived
   list is not empty. Print exactly: `SKILL_CONTRACT_REPORT runs=<n> misses=<m>` (n
   counts every row, m the miss rows), then one line per skill and item among the miss
   rows, `<skill> <item> misses=<k>` (missing and waived ids both count), then one line
-  per miss row, `<session id> <skill> <outcome> <missing or waived ids>`. Exit 0.
+  per miss row, `<session id> <skill> <outcome> <missing or waived ids>`; for an exited_early
+  row the last part is `<step>: <reason>` instead. An exited_early row adds the line
+  `<skill> exited_early misses=<k>` after the item lines. Exit 0.
 - stop (no command, as the Stop hook): read the hook JSON from stdin. If it has
   last_assistant_message that isn't empty after trimming, re-read the transcript for up to 2 seconds until the final
   assistant text of the current turn equals it; if it never does, append it as the
@@ -224,7 +237,7 @@ unreadable. Skip any line that isn't a valid JSON object, wherever it is.
   allow and write nothing. Then take the most
   recently loaded skill that has a contract and decide in this order:
   1. No skill with a contract loaded: exit 0, record nothing.
-  2. This run is already recorded met, met_waived or met_after_block: it is final.
+  2. This run is already recorded met, met_waived, met_after_block or exited_early: it is final.
      Allow the stop and change nothing, so later unrelated turns in the session never
      reopen it. Pending agents (step 4) still get the deferred_agents and deferred_at
      bookkeeping here (time first seen, never the tool_use's own timestamp) in every
@@ -260,7 +273,9 @@ unreadable. Skip any line that isn't a valid JSON object, wherever it is.
      "agents_blocked_at" (ISO time) the first time. A later stop with stop_hook_active
      true is still checked and can block when agents_blocked_at is set; step 5's
      "another hook" rule applies only when it is absent.
-  5. Check the items, then:
+  5. If the run exited early (see Early exit), record outcome exited_early with "reason" and
+     "step", allow the stop and don't block: the model stopped on purpose, and the record shows
+     it. Otherwise check the items, then:
      - All met: met_after_block if the record has blocked_at (waived ids from this
        check), else
        met_waived if there are waivers, else met.
@@ -285,7 +300,7 @@ input, allow and record nothing), shaped
 exactly {"session_id":"...","runs":[{"key":"<skill>@<line>","skill":"...",
 "load_line":N,"outcome":"...","missing":[...],"waived":[...],"time":"<ISO>",
 "transcript_path":"..."}]}, one entry per run key, updated in place; outcomes are met,
-met_waived, blocked, met_after_block, miss and deferred. Add "blocked_at" (ISO time)
+met_waived, blocked, met_after_block, miss, deferred and exited_early (which also holds "reason" and "step"). Add "blocked_at" (ISO time)
 when the run is first blocked and keep it, "agents_blocked_at" as step 4 says (only on
 pending-agent writes; drop it when the outcome becomes met, blocked, miss or
 met_after_block), and
@@ -309,8 +324,9 @@ expected results:
   text with SKILL_CONTRACT_HEADLESS=1: checked and blocked. Final message with
   STATUS: NEEDS_CONTEXT: allow, nothing recorded. "STATUS: DONE" and a closing
   question: checked.
-- Final message "STATUS: BLOCKED", or a line starting "Nothing to review": met in
-  check, stop and report.
+- Final message "STATUS: BLOCKED", or a line starting "Nothing to review": exited_early in
+  check (exit 7), stop and report, never met; the record holds the reason and the step, and
+  report lists it.
 - An `echo` that prints the test marker: missing. The real test command sharing a
   Bash call with `node -e "x.then(m => console.log(m))" > /tmp/out.txt`: counts.
 - SKILL.md read twice mid-run: one run. A system-reminder user message (or one with
@@ -372,7 +388,8 @@ expected results:
 Fix what doesn't behave as above, then delete the fake files and the records they made.
 
 Read SKILL.md back from disk. Verify the first line is --- and the line after
-contract is exactly ---. Fix either delimiter if missing before continuing.
+contract is exactly ---, and that every injected command of the original skill is still in
+SKILL.md. Fix any of these if missing before continuing.
 
 Step 8. Register both hooks in .claude/settings.json. Merge with what's there, don't
 overwrite other settings. Use commands of the form
@@ -380,4 +397,4 @@ node "$CLAUDE_PROJECT_DIR/.claude/hooks/skill-route.mjs".
 
 Step 9. Report in a short table: the old SKILL.md word count, the new one, each
 section file with its word count, the contract items with their kind and what proves
-them, and the triggers. Then list the files you created or changed.
+them, and the triggers. Then list the injected commands you kept and the files you created or changed.
