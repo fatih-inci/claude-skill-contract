@@ -76,3 +76,5 @@ In those 10 sessions with this prompt's hooks, the check sent Claude back once: 
 - I tested it on skills of up to about 48,000 words, with one model (Opus 5.5).
 
 The full write-up, with the test results, is on [fatihinci.com](https://fatihinci.com/blog/does-claude-skip-skill-steps/).
+
+Made by [Fatih İnci](https://fatihinci.com).
